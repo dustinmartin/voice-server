@@ -1,8 +1,10 @@
 """Parakeet STT Server — OpenAI-compatible speech-to-text API."""
 
+import asyncio
 import os
 import subprocess
 import tempfile
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -11,6 +13,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import PlainTextResponse
 
 MODEL_ID = os.environ.get("PARAKEET_MODEL", "nvidia/parakeet-tdt-0.6b-v2")
+IDLE_TIMEOUT = int(os.environ.get("PARAKEET_IDLE_TIMEOUT", "300"))
 
 
 def convert_to_wav(input_path: str) -> str:
@@ -28,14 +31,58 @@ def convert_to_wav(input_path: str) -> str:
     return output_path
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
+def _load_model():
+    """Load the Parakeet model into VRAM."""
     from nano_parakeet import from_pretrained
 
     print(f"Loading model: {MODEL_ID}")
-    app.state.model = from_pretrained(MODEL_ID)
+    model = from_pretrained(MODEL_ID)
     print("Model loaded — ready to transcribe")
+    return model
+
+
+def _unload_model(app: FastAPI):
+    """Unload the model and free VRAM."""
+    import torch
+
+    if app.state.model is None:
+        return
+    del app.state.model
+    app.state.model = None
+    torch.cuda.empty_cache()
+    print("Model unloaded — VRAM freed")
+
+
+async def _idle_watchdog(app: FastAPI):
+    """Background task that unloads the model after IDLE_TIMEOUT seconds of inactivity."""
+    if IDLE_TIMEOUT <= 0:
+        return
+    while True:
+        await asyncio.sleep(10)
+        if app.state.model is None:
+            continue
+        elapsed = time.monotonic() - app.state.last_activity
+        if elapsed >= IDLE_TIMEOUT:
+            print(f"Idle for {int(elapsed)}s — unloading model")
+            _unload_model(app)
+
+
+def _ensure_model(app: FastAPI):
+    """Ensure the model is loaded, reloading if it was unloaded due to inactivity."""
+    if app.state.model is None:
+        app.state.model = _load_model()
+    app.state.last_activity = time.monotonic()
+    return app.state.model
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.model = _load_model()
+    app.state.last_activity = time.monotonic()
+    watchdog = asyncio.create_task(_idle_watchdog(app))
     yield
+    watchdog.cancel()
+    _unload_model(app)
 
 
 app = FastAPI(title="Parakeet STT", version="0.1.0", lifespan=lifespan)
@@ -58,7 +105,8 @@ async def transcribe(
     wav_path = None
     try:
         wav_path = convert_to_wav(tmp_path)
-        text = request.app.state.model.transcribe(wav_path)
+        stt_model = _ensure_model(request.app)
+        text = stt_model.transcribe(wav_path)
 
         if response_format == "text":
             return PlainTextResponse(text)
@@ -78,7 +126,11 @@ async def transcribe(
 
 @app.get("/health")
 async def health(request: Request):
-    return {"status": "ok", "model": MODEL_ID}
+    return {
+        "status": "ok",
+        "model": MODEL_ID,
+        "model_loaded": request.app.state.model is not None,
+    }
 
 
 if __name__ == "__main__":

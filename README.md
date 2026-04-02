@@ -57,13 +57,28 @@ Response:
 curl http://localhost:8000/health
 ```
 
+## Lazy mode (default)
+
+The server automatically unloads the model from VRAM after a period of inactivity (default: 5 minutes). When a new transcription request arrives and the model is unloaded, it reloads automatically (~3s delay).
+
+This is useful when the GPU is shared with other workloads — the model only occupies VRAM while actively in use.
+
+The `/health` endpoint includes a `model_loaded` field so callers can check whether the model is currently in VRAM:
+
+```json
+{"status": "ok", "model": "nvidia/parakeet-tdt-0.6b-v2", "model_loaded": true}
+```
+
+Set `PARAKEET_IDLE_TIMEOUT=0` to disable lazy mode (model stays loaded forever).
+
 ## Configuration
 
-| Environment variable | Default                         | Description         |
-|----------------------|---------------------------------|---------------------|
-| `PARAKEET_MODEL`     | `nvidia/parakeet-tdt-0.6b-v2`  | HuggingFace model ID |
-| `HOST`               | `0.0.0.0`                       | Bind address        |
-| `PORT`               | `8000`                          | Listen port         |
+| Environment variable     | Default                         | Description                                      |
+|--------------------------|---------------------------------|--------------------------------------------------|
+| `PARAKEET_MODEL`         | `nvidia/parakeet-tdt-0.6b-v2`  | HuggingFace model ID                             |
+| `PARAKEET_IDLE_TIMEOUT`  | `300`                           | Seconds of inactivity before unloading model (0 = never) |
+| `HOST`                   | `0.0.0.0`                       | Bind address                                     |
+| `PORT`                   | `8000`                          | Listen port                                      |
 
 ## Notes
 
