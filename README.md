@@ -75,8 +75,11 @@ Set `PARAKEET_IDLE_TIMEOUT=0` to disable lazy mode (model stays loaded forever).
 
 | Environment variable     | Default                         | Description                                      |
 |--------------------------|---------------------------------|--------------------------------------------------|
-| `PARAKEET_MODEL`         | `nvidia/parakeet-tdt-0.6b-v2`  | HuggingFace model ID                             |
+| `PARAKEET_MODEL`         | `nvidia/parakeet-tdt-0.6b-v3`  | HuggingFace model ID                             |
 | `PARAKEET_IDLE_TIMEOUT`  | `300`                           | Seconds of inactivity before unloading model (0 = never) |
+| `FFMPEG_BINARY`          | `ffmpeg`                        | Path to ffmpeg binary used for audio conversion  |
+| `PARAKEET_CHUNK_SECONDS` | `300`                           | Long-audio chunk size to avoid GPU OOM           |
+| `UV_BINARY`              | `/home/linuxbrew/.linuxbrew/bin/uv` | Path to uv binary used by `start.sh`             |
 | `HOST`                   | `0.0.0.0`                       | Bind address                                     |
 | `PORT`                   | `8000`                          | Listen port                                      |
 
