@@ -2,6 +2,7 @@
 
 import asyncio
 import gc
+import io
 import math
 import os
 import subprocess
@@ -15,14 +16,38 @@ from types import SimpleNamespace
 
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, Response
+from pydantic import BaseModel, Field
 
 MODEL_ID = os.environ.get("PARAKEET_MODEL", "nvidia/parakeet-tdt-0.6b-v3")
+TTS_MODEL_ID = os.environ.get("KOKORO_MODEL", "hexgrad/Kokoro-82M")
+TTS_DEFAULT_VOICE = os.environ.get("KOKORO_DEFAULT_VOICE", "af_heart")
 IDLE_TIMEOUT = int(os.environ.get("PARAKEET_IDLE_TIMEOUT", "30"))
 UNLOAD_MODE = os.environ.get("PARAKEET_UNLOAD_MODE", "full").strip().lower()
 LAZY_LOAD = os.environ.get("PARAKEET_LAZY_LOAD", "1").strip().lower() not in {"0", "false", "no"}
 CHUNK_SECONDS = int(os.environ.get("PARAKEET_CHUNK_SECONDS", "300"))
 _MODEL_LOCK = threading.Lock()
+_TTS_LOCK = threading.Lock()
+
+KOKORO_VOICES = [
+    "af_heart", "af_bella", "af_nicole", "af_sarah", "af_sky", "af_nova",
+    "af_alloy", "af_aoede", "af_jessica", "af_kore", "af_river",
+    "am_adam", "am_michael", "am_echo", "am_eric", "am_fenrir", "am_liam", "am_onyx", "am_puck",
+    "bf_emma", "bf_isabella", "bf_alice", "bf_lily",
+    "bm_george", "bm_lewis", "bm_daniel", "bm_fable",
+]
+
+OPENAI_VOICE_MAP = {
+    "alloy": "af_alloy",
+    "echo": "am_echo",
+    "fable": "bm_fable",
+    "onyx": "am_onyx",
+    "nova": "af_nova",
+    "shimmer": "af_sky",
+    "coral": "af_heart",
+    "sage": "af_bella",
+    "ash": "am_michael",
+}
 
 
 def convert_to_wav(input_path: str) -> str:
@@ -78,6 +103,38 @@ def _unload_model(app: FastAPI, force_full: bool = False):
     print("Model fully unloaded — VRAM and RAM freed")
 
 
+def _unload_tts(app: FastAPI):
+    """Unload Kokoro TTS pipelines and free VRAM."""
+    import torch
+
+    pipelines = getattr(app.state, "tts_pipelines", None)
+    if not pipelines:
+        return
+    pipelines.clear()
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    print("TTS unloaded — VRAM and RAM freed", flush=True)
+
+
+def _ensure_tts_pipeline(app: FastAPI, lang_code: str):
+    """Ensure the Kokoro KPipeline for lang_code is loaded on GPU."""
+    import torch
+    from kokoro import KPipeline
+
+    pipelines = getattr(app.state, "tts_pipelines", None)
+    if pipelines is None:
+        pipelines = {}
+        app.state.tts_pipelines = pipelines
+    if lang_code not in pipelines:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        print(f"Loading TTS pipeline ({TTS_MODEL_ID}, lang={lang_code}, device={device})", flush=True)
+        pipelines[lang_code] = KPipeline(lang_code=lang_code, repo_id=TTS_MODEL_ID, device=device)
+        print("TTS pipeline loaded — ready to speak", flush=True)
+    app.state.tts_last_activity = time.monotonic()
+    return pipelines[lang_code]
+
+
 async def _idle_watchdog(app: FastAPI):
     """Background task that frees GPU VRAM after IDLE_TIMEOUT seconds of inactivity."""
     if IDLE_TIMEOUT <= 0:
@@ -86,14 +143,19 @@ async def _idle_watchdog(app: FastAPI):
     while True:
         await asyncio.sleep(check_interval)
         with _MODEL_LOCK:
-            if getattr(app.state, "model", None) is None or not getattr(app.state, "model_on_gpu", False):
-                continue
-            if getattr(app.state, "in_flight", 0) > 0:
-                continue
-            elapsed = time.monotonic() - getattr(app.state, "last_activity", 0.0)
-            if elapsed >= IDLE_TIMEOUT:
-                print(f"Idle for {int(elapsed)}s — freeing GPU VRAM")
-                _unload_model(app)
+            if getattr(app.state, "model", None) is not None and getattr(app.state, "model_on_gpu", False):
+                if getattr(app.state, "in_flight", 0) == 0:
+                    elapsed = time.monotonic() - getattr(app.state, "last_activity", 0.0)
+                    if elapsed >= IDLE_TIMEOUT:
+                        print(f"Idle for {int(elapsed)}s — freeing STT GPU VRAM", flush=True)
+                        _unload_model(app)
+        with _TTS_LOCK:
+            if getattr(app.state, "tts_pipelines", None):
+                if getattr(app.state, "tts_in_flight", 0) == 0:
+                    elapsed = time.monotonic() - getattr(app.state, "tts_last_activity", 0.0)
+                    if elapsed >= IDLE_TIMEOUT:
+                        print(f"TTS idle for {int(elapsed)}s — freeing TTS GPU VRAM", flush=True)
+                        _unload_tts(app)
 
 
 def _ensure_model(app: FastAPI):
@@ -117,6 +179,9 @@ async def lifespan(app: FastAPI):
     app.state.model_on_gpu = False
     app.state.in_flight = 0
     app.state.last_activity = time.monotonic()
+    app.state.tts_pipelines = {}
+    app.state.tts_in_flight = 0
+    app.state.tts_last_activity = time.monotonic()
     if not LAZY_LOAD:
         with _MODEL_LOCK:
             app.state.model = _load_model()
@@ -127,6 +192,8 @@ async def lifespan(app: FastAPI):
     watchdog.cancel()
     with _MODEL_LOCK:
         _unload_model(app, force_full=True)
+    with _TTS_LOCK:
+        _unload_tts(app)
 
 
 app = FastAPI(title="Parakeet STT", version="0.1.0", lifespan=lifespan)
@@ -525,9 +592,129 @@ async def openai_compatible_transcribe_v2_alias(
     )
 
 
+class SpeechRequest(BaseModel):
+    model: str = Field(default="kokoro")
+    input: str
+    voice: str = Field(default=TTS_DEFAULT_VOICE)
+    response_format: str = Field(default="mp3")
+    speed: float = Field(default=1.0, ge=0.25, le=4.0)
+
+
+def _resolve_kokoro_voice(voice: str | None) -> tuple[str, str]:
+    """Map requested voice name to (kokoro_voice, lang_code)."""
+    raw = (voice or TTS_DEFAULT_VOICE).strip().lower()
+    mapped = OPENAI_VOICE_MAP.get(raw, raw)
+    if not mapped:
+        mapped = TTS_DEFAULT_VOICE
+    lang_code = "b" if mapped.startswith(("bf_", "bm_")) else "a"
+    return mapped, lang_code
+
+
+def _encode_tts_audio(samples, response_format: str, sample_rate: int = 24000) -> tuple[bytes, str]:
+    """Encode float32 mono samples into the requested OpenAI audio format."""
+    import numpy as np
+    import soundfile as sf
+
+    fmt = (response_format or "mp3").strip().lower()
+    if fmt == "pcm":
+        pcm = np.clip(samples, -1.0, 1.0)
+        return (pcm * 32767.0).astype("<i2").tobytes(), "audio/pcm"
+
+    wav_buf = io.BytesIO()
+    sf.write(wav_buf, samples, sample_rate, format="WAV", subtype="PCM_16")
+    wav_bytes = wav_buf.getvalue()
+    if fmt == "wav":
+        return wav_bytes, "audio/wav"
+
+    ffmpeg_map = {
+        "mp3": (["-f", "mp3", "-b:a", "192k"], "audio/mpeg"),
+        "opus": (["-f", "ogg", "-c:a", "libopus", "-b:a", "96k"], "audio/opus"),
+        "flac": (["-f", "flac"], "audio/flac"),
+        "aac": (["-f", "adts", "-c:a", "aac", "-b:a", "192k"], "audio/aac"),
+    }
+    if fmt not in ffmpeg_map:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported response_format '{fmt}'. Expected one of: mp3, wav, opus, flac, aac, pcm",
+        )
+    args, media_type = ffmpeg_map[fmt]
+    ffmpeg_binary = os.environ.get("FFMPEG_BINARY", "ffmpeg")
+    proc = subprocess.run(
+        [ffmpeg_binary, "-y", "-f", "wav", "-i", "pipe:0", *args, "pipe:1"],
+        input=wav_bytes,
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.decode(errors="replace"))
+    return proc.stdout, media_type
+
+
+async def _speech_impl(request: Request, body: SpeechRequest) -> Response:
+    """Generate OpenAI-compatible speech audio using Kokoro-82M."""
+    import numpy as np
+
+    text = body.input.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Input text must not be empty.")
+
+    voice, lang_code = _resolve_kokoro_voice(body.voice)
+    try:
+        with _TTS_LOCK:
+            request.app.state.tts_in_flight = getattr(request.app.state, "tts_in_flight", 0) + 1
+            try:
+                pipe = _ensure_tts_pipeline(request.app, lang_code)
+                chunks = []
+                for _, _, audio in pipe(text, voice=voice, speed=float(body.speed)):
+                    arr = audio.detach().cpu().numpy() if hasattr(audio, "detach") else np.asarray(audio)
+                    if arr.size:
+                        chunks.append(arr.astype(np.float32, copy=False))
+            finally:
+                request.app.state.tts_last_activity = time.monotonic()
+                request.app.state.tts_in_flight = max(0, getattr(request.app.state, "tts_in_flight", 1) - 1)
+
+        if not chunks:
+            raise RuntimeError("TTS generated empty audio.")
+        samples = np.concatenate(chunks)
+        payload, media_type = _encode_tts_audio(samples, body.response_format)
+        return Response(content=payload, media_type=media_type)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        print(f"ERROR in /v1/audio/speech: {exc}", flush=True)
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/v1/audio/speech")
+async def create_speech(request: Request, body: SpeechRequest):
+    return await _speech_impl(request, body)
+
+
+@app.post("/openai/v1/audio/speech")
+async def create_openai_speech(request: Request, body: SpeechRequest):
+    return await _speech_impl(request, body)
+
+
+@app.get("/v1/audio/voices")
+async def list_voices():
+    return {"voices": KOKORO_VOICES}
+
+
+@app.get("/openai/v1/audio/voices")
+async def list_openai_voices():
+    return {"voices": KOKORO_VOICES}
+
+
 def _models_payload() -> dict:
     """Return an OpenAI-compatible model list payload."""
-    model_ids = [MODEL_ID, MODEL_ID.split("/")[-1], "whisper-1"]
+    model_ids = [
+        MODEL_ID,
+        MODEL_ID.split("/")[-1],
+        "whisper-1",
+        "kokoro",
+        TTS_MODEL_ID,
+        "tts-1",
+        "tts-1-hd",
+    ]
     seen = set()
     data = []
     for mid in model_ids:
@@ -552,8 +739,10 @@ async def health(request: Request):
     return {
         "status": "ok",
         "model": MODEL_ID,
+        "tts_model": TTS_MODEL_ID,
         "model_loaded": getattr(request.app.state, "model", None) is not None,
         "model_on_gpu": bool(getattr(request.app.state, "model_on_gpu", False)),
+        "tts_loaded": bool(getattr(request.app.state, "tts_pipelines", None)),
         "unload_mode": UNLOAD_MODE,
         "idle_timeout": IDLE_TIMEOUT,
     }

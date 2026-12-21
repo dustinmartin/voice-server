@@ -8,6 +8,7 @@ dependencies = [
     "fastapi",
     "uvicorn[standard]",
     "python-multipart",
+    "kokoro>=0.9.4",
 ]
 
 [[tool.uv.index]]
