@@ -1,61 +1,53 @@
-# Parakeet STT Server
+# Voice Server
 
-Local speech-to-text HTTP server using [NVIDIA Parakeet TDT v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2), exposed as an OpenAI-compatible API.
+A lightweight, self-hosted **OpenAI-compatible voice API server** providing both local **Speech-to-Text (STT)** via [NVIDIA Parakeet TDT](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) (`nano-parakeet`) and **Text-to-Speech (TTS)** via [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M).
 
-Uses [nano-parakeet](https://github.com/andimarafioti/nano-parakeet) for lightweight pure-PyTorch inference (5 dependencies, ~3s cold start, no NeMo required).
+Designed for any app or script that speaks the OpenAI `/v1/audio/*` API (Open WebUI, OpenBot, custom Python/Node clients, home automation, etc.) without needing the heavy NVIDIA NeMo toolkit or cloud subscriptions.
 
-## Prerequisites
+## Features
 
-- Linux with NVIDIA GPU (CUDA)
-- [uv](https://github.com/astral-sh/uv) installed
-- ffmpeg installed (`sudo apt install ffmpeg`)
+- **Fast local Speech-to-Text:** Uses `nano-parakeet` (pure PyTorch `bfloat16` on CUDA, no NeMo required) with automatic `ffmpeg` format conversion and long-audio chunking.
+- **Natural local Text-to-Speech:** Uses `kokoro` (Kokoro-82M, ~550 MB VRAM) with 27 American and British English voices plus automatic mapping for standard OpenAI voice names (`alloy`, `echo`, `fable`, `onyx`, `nova`, `shimmer`, `coral`, `sage`, `ash`).
+- **OpenAI-compatible endpoints:**
+  - `POST /v1/audio/transcriptions` (plus `/openai/v1/audio/transcriptions` and `/v2/audio/transcriptions` for strict OpenAI response schemas including `json`, `text`, `verbose_json`, `srt`, `vtt`, `diarized_json`, and word/segment timestamps)
+  - `POST /v1/audio/speech` (plus `/openai/v1/audio/speech`) supporting `mp3`, `wav`, `opus`, `flac`, `aac`, and `pcm`
+  - `GET /v1/audio/voices` (plus `/openai/v1/audio/voices`)
+  - `GET /v1/models` (plus `/openai/v1/models`)
+  - `GET /health`
+- **Lazy loading & automatic GPU VRAM unload:** Boots using 0 VRAM, loads STT or TTS on demand, and frees GPU VRAM automatically after a configurable idle timeout.
 
-## Setup
+## Requirements
+
+- Linux (or compatible environment) with an NVIDIA GPU (CUDA) recommended; CPU fallback works for TTS
+- [uv](https://docs.astral.sh/uv/)
+- `ffmpeg` installed and on `PATH` (or set via `FFMPEG_BINARY`)
+
+## Quick Start
 
 ```bash
-# Install dependencies (first run downloads PyTorch + CUDA wheels — may take a few minutes)
+git clone https://github.com/dustinmartin/voice-server.git
+cd voice-server
 uv sync
+uv run uvicorn server:app --host 0.0.0.0 --port 8000
 ```
 
-## Usage
+Or run via the helper script:
 
 ```bash
-# Start the server
 ./start.sh
-
-# Or with custom host/port
-HOST=127.0.0.1 PORT=9000 ./start.sh
 ```
 
-The first request triggers a one-time model download (~1.1 GB).
+## Usage Examples
 
-### Transcribe audio
+### Speech-to-Text (Transcription)
 
 ```bash
 curl -X POST http://localhost:8000/v1/audio/transcriptions \
-  -F "file=@recording.wav"
+  -F "file=@recording.wav" \
+  -F "model=whisper-1"
 ```
 
-Response:
-
-```json
-{"text": "the transcribed text appears here"}
-```
-
-### Supported parameters
-
-The original `/v1/audio/transcriptions` endpoint remains in place for existing local clients.
-
-| Parameter         | Default               | Description                    |
-|-------------------|-----------------------|--------------------------------|
-| `file`            | *(required)*          | Audio file (wav, mp3, m4a, etc.) |
-| `model`           | `parakeet-tdt-0.6b-v2`| Ignored — always uses Parakeet |
-| `language`        | `en`                  | Ignored — English only         |
-| `response_format` | `json`                | `json`, `text`, or simplified `verbose_json` |
-
-### OpenAI-compatible transcription API
-
-For clients that expect OpenAI's current transcription response schemas, use the newer compatibility endpoint:
+With word/segment timestamps (full OpenAI schema):
 
 ```bash
 curl -X POST http://localhost:8000/openai/v1/audio/transcriptions \
@@ -66,52 +58,88 @@ curl -X POST http://localhost:8000/openai/v1/audio/transcriptions \
   -F "timestamp_granularities[]=segment"
 ```
 
-`/v2/audio/transcriptions` is available as an alias for the same compatibility API.
-
-The compatibility API requires `file` and `model` like OpenAI, but the local backend ignores `model` and always uses the configured Parakeet model. It accepts these OpenAI transcription options for client compatibility: `language`, `prompt`, `response_format`, `temperature`, `include[]`, `timestamp_granularities[]`, `stream`, `chunking_strategy`, `known_speaker_names[]`, and `known_speaker_references[]`. Unsupported options are ignored.
-
-Supported `response_format` values:
-
-- `json` — `{ "text": "...", "usage": { "type": "duration", "seconds": N } }`
-- `text` — plain transcript text
-- `verbose_json` — OpenAI-style `task`, `language`, `duration`, `text`, optional `words`/`segments`, and duration `usage`
-- `srt` / `vtt` — subtitle text generated from Parakeet segments
-- `diarized_json` — OpenAI-style diarized response shape with placeholder speaker `A` because this endpoint does not perform speaker identification
-
-### Health check
+### Text-to-Speech
 
 ```bash
-curl http://localhost:8000/health
+curl -X POST http://localhost:8000/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "kokoro",
+    "voice": "af_heart",
+    "input": "Hello from your local voice server.",
+    "response_format": "mp3"
+  }' \
+  --output speech.mp3
 ```
 
-## Lazy mode (default)
+### OpenAI Python SDK
 
-The server automatically unloads the model from VRAM after a period of inactivity (default: 5 minutes). When a new transcription request arrives and the model is unloaded, it reloads automatically (~3s delay).
+```python
+from openai import OpenAI
 
-This is useful when the GPU is shared with other workloads — the model only occupies VRAM while actively in use.
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="local")
 
-The `/health` endpoint includes a `model_loaded` field so callers can check whether the model is currently in VRAM:
+# Transcribe
+with open("recording.wav", "rb") as f:
+    transcript = client.audio.transcriptions.create(model="whisper-1", file=f)
+print(transcript.text)
 
-```json
-{"status": "ok", "model": "nvidia/parakeet-tdt-0.6b-v2", "model_loaded": true}
+# Speak
+speech = client.audio.speech.create(
+    model="kokoro",
+    voice="af_heart",
+    input="Hello world!",
+)
+speech.stream_to_file("hello.mp3")
 ```
-
-Set `PARAKEET_IDLE_TIMEOUT=0` to disable lazy mode (model stays loaded forever).
 
 ## Configuration
 
-| Environment variable     | Default                         | Description                                      |
-|--------------------------|---------------------------------|--------------------------------------------------|
-| `PARAKEET_MODEL`         | `nvidia/parakeet-tdt-0.6b-v3`  | HuggingFace model ID                             |
-| `PARAKEET_IDLE_TIMEOUT`  | `300`                           | Seconds of inactivity before unloading model (0 = never) |
-| `FFMPEG_BINARY`          | `ffmpeg`                        | Path to ffmpeg binary used for audio conversion  |
-| `PARAKEET_CHUNK_SECONDS` | `300`                           | Long-audio chunk size to avoid GPU OOM           |
-| `UV_BINARY`              | `/home/linuxbrew/.linuxbrew/bin/uv` | Path to uv binary used by `start.sh`             |
-| `HOST`                   | `0.0.0.0`                       | Bind address                                     |
-| `PORT`                   | `8000`                          | Listen port                                      |
+| Environment variable | Default | Description |
+| --- | --- | --- |
+| `PARAKEET_MODEL` | `nvidia/parakeet-tdt-0.6b-v3` | Hugging Face Parakeet STT model ID |
+| `KOKORO_MODEL` | `hexgrad/Kokoro-82M` | Hugging Face Kokoro TTS model ID |
+| `KOKORO_DEFAULT_VOICE` | `af_heart` | Default Kokoro voice when none is specified |
+| `PARAKEET_LAZY_LOAD` | `1` | Start with 0 VRAM (`1`) or preload STT on startup (`0`) |
+| `PARAKEET_IDLE_TIMEOUT` | `30` | Seconds of inactivity before unloading models (`0` = never unload; `900`–`1800` recommended for interactive chat) |
+| `PARAKEET_UNLOAD_MODE` | `full` | Unload strategy (`full` cleanly releases VRAM and RAM) |
+| `PARAKEET_CHUNK_SECONDS` | `300` | Chunk duration in seconds for long audio files |
+| `FFMPEG_BINARY` | `ffmpeg` | Path to `ffmpeg` binary |
+| `HOST` | `0.0.0.0` | Listen address (used by `start.sh`) |
+| `PORT` | `8000` | Listen port (used by `start.sh`) |
 
-## Notes
+## Running as a systemd User Service
 
-- **English only** — Parakeet TDT v2 supports English. For multilingual, look at v3.
-- **nano-parakeet** handles model loading and inference without the full NeMo toolkit. If you need timestamps, streaming, or fine-tuning, switch to `nemo_toolkit[asr]` instead.
-- Audio is converted to 16 kHz mono WAV via ffmpeg before transcription, so any format ffmpeg supports will work.
+Create `~/.config/systemd/user/voice-server.service`:
+
+```ini
+[Unit]
+Description=Local OpenAI-Compatible Voice Server
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/voice-server
+ExecStart=/usr/bin/uv run uvicorn server:app --host 0.0.0.0 --port 8000
+Restart=on-failure
+RestartSec=5
+Environment=PARAKEET_IDLE_TIMEOUT=1800
+Environment=PARAKEET_UNLOAD_MODE=full
+Environment=PARAKEET_LAZY_LOAD=1
+
+[Install]
+WantedBy=default.target
+```
+
+Then enable and start it:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now voice-server.service
+```
+
+## Tests
+
+```bash
+uv run python -m unittest discover -s . -p 'test_*.py' -v
+```
