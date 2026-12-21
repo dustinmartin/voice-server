@@ -18,8 +18,8 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import PlainTextResponse
 
 MODEL_ID = os.environ.get("PARAKEET_MODEL", "nvidia/parakeet-tdt-0.6b-v3")
-IDLE_TIMEOUT = int(os.environ.get("PARAKEET_IDLE_TIMEOUT", "15"))
-UNLOAD_MODE = os.environ.get("PARAKEET_UNLOAD_MODE", "offload").strip().lower()
+IDLE_TIMEOUT = int(os.environ.get("PARAKEET_IDLE_TIMEOUT", "30"))
+UNLOAD_MODE = os.environ.get("PARAKEET_UNLOAD_MODE", "full").strip().lower()
 LAZY_LOAD = os.environ.get("PARAKEET_LAZY_LOAD", "1").strip().lower() not in {"0", "false", "no"}
 CHUNK_SECONDS = int(os.environ.get("PARAKEET_CHUNK_SECONDS", "300"))
 _MODEL_LOCK = threading.Lock()
@@ -368,11 +368,13 @@ async def transcribe(
             return payload
         return {"text": text}
     except RuntimeError as exc:
+        print(f"ERROR in transcription: {exc}", flush=True)
         raise HTTPException(
             status_code=400,
             detail=f"Audio conversion or transcription failed: {exc}",
         )
     except Exception as e:
+        print(f"ERROR in transcription: {e}", flush=True)
         raise HTTPException(status_code=500, detail=str(e))
     finally:
         os.unlink(tmp_path)
@@ -463,11 +465,13 @@ async def _openai_compatible_transcribe_impl(
             }
         return {"text": text, "usage": _usage_duration(duration)}
     except RuntimeError as exc:
+        print(f"ERROR in transcription: {exc}", flush=True)
         raise HTTPException(
             status_code=400,
             detail=f"Audio conversion or transcription failed: {exc}",
         )
     except Exception as e:
+        print(f"ERROR in transcription: {e}", flush=True)
         raise HTTPException(status_code=500, detail=str(e))
     finally:
         os.unlink(tmp_path)
