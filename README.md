@@ -44,12 +44,39 @@ Response:
 
 ### Supported parameters
 
+The original `/v1/audio/transcriptions` endpoint remains in place for existing local clients.
+
 | Parameter         | Default               | Description                    |
 |-------------------|-----------------------|--------------------------------|
 | `file`            | *(required)*          | Audio file (wav, mp3, m4a, etc.) |
 | `model`           | `parakeet-tdt-0.6b-v2`| Ignored — always uses Parakeet |
 | `language`        | `en`                  | Ignored — English only         |
-| `response_format` | `json`                | `json` or `text`               |
+| `response_format` | `json`                | `json`, `text`, or simplified `verbose_json` |
+
+### OpenAI-compatible transcription API
+
+For clients that expect OpenAI's current transcription response schemas, use the newer compatibility endpoint:
+
+```bash
+curl -X POST http://localhost:8000/openai/v1/audio/transcriptions \
+  -F "file=@recording.wav" \
+  -F "model=whisper-1" \
+  -F "response_format=verbose_json" \
+  -F "timestamp_granularities[]=word" \
+  -F "timestamp_granularities[]=segment"
+```
+
+`/v2/audio/transcriptions` is available as an alias for the same compatibility API.
+
+The compatibility API requires `file` and `model` like OpenAI, but the local backend ignores `model` and always uses the configured Parakeet model. It accepts these OpenAI transcription options for client compatibility: `language`, `prompt`, `response_format`, `temperature`, `include[]`, `timestamp_granularities[]`, `stream`, `chunking_strategy`, `known_speaker_names[]`, and `known_speaker_references[]`. Unsupported options are ignored.
+
+Supported `response_format` values:
+
+- `json` — `{ "text": "...", "usage": { "type": "duration", "seconds": N } }`
+- `text` — plain transcript text
+- `verbose_json` — OpenAI-style `task`, `language`, `duration`, `text`, optional `words`/`segments`, and duration `usage`
+- `srt` / `vtt` — subtitle text generated from Parakeet segments
+- `diarized_json` — OpenAI-style diarized response shape with placeholder speaker `A` because this endpoint does not perform speaker identification
 
 ### Health check
 

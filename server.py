@@ -1,9 +1,12 @@
 """Parakeet STT Server — OpenAI-compatible speech-to-text API."""
 
 import asyncio
+import gc
+import math
 import os
 import subprocess
 import tempfile
+import threading
 import time
 import wave
 from contextlib import asynccontextmanager
@@ -15,8 +18,11 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import PlainTextResponse
 
 MODEL_ID = os.environ.get("PARAKEET_MODEL", "nvidia/parakeet-tdt-0.6b-v3")
-IDLE_TIMEOUT = int(os.environ.get("PARAKEET_IDLE_TIMEOUT", "300"))
+IDLE_TIMEOUT = int(os.environ.get("PARAKEET_IDLE_TIMEOUT", "15"))
+UNLOAD_MODE = os.environ.get("PARAKEET_UNLOAD_MODE", "offload").strip().lower()
+LAZY_LOAD = os.environ.get("PARAKEET_LAZY_LOAD", "1").strip().lower() not in {"0", "false", "no"}
 CHUNK_SECONDS = int(os.environ.get("PARAKEET_CHUNK_SECONDS", "300"))
+_MODEL_LOCK = threading.Lock()
 
 
 def convert_to_wav(input_path: str) -> str:
@@ -45,59 +51,189 @@ def _load_model():
     return model
 
 
-def _unload_model(app: FastAPI):
-    """Unload the model and free VRAM."""
+def _unload_model(app: FastAPI, force_full: bool = False):
+    """Release GPU VRAM by offloading to CPU RAM (fast ~150ms reload) or fully unloading."""
+    import nano_parakeet
     import torch
 
-    if app.state.model is None:
+    if getattr(app.state, "model", None) is None:
         return
+    if not force_full and UNLOAD_MODE == "offload":
+        if getattr(app.state, "model_on_gpu", False):
+            app.state.model.to("cpu")
+            app.state.model_on_gpu = False
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            print("Model offloaded to CPU RAM — GPU VRAM freed")
+        return
+
     del app.state.model
     app.state.model = None
-    torch.cuda.empty_cache()
-    print("Model unloaded — VRAM freed")
+    app.state.model_on_gpu = False
+    nano_parakeet._MODEL_CACHE.clear()
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    print("Model fully unloaded — VRAM and RAM freed")
 
 
 async def _idle_watchdog(app: FastAPI):
-    """Background task that unloads the model after IDLE_TIMEOUT seconds of inactivity."""
+    """Background task that frees GPU VRAM after IDLE_TIMEOUT seconds of inactivity."""
     if IDLE_TIMEOUT <= 0:
         return
+    check_interval = max(1, min(5, IDLE_TIMEOUT // 2))
     while True:
-        await asyncio.sleep(10)
-        if app.state.model is None:
-            continue
-        elapsed = time.monotonic() - app.state.last_activity
-        if elapsed >= IDLE_TIMEOUT:
-            print(f"Idle for {int(elapsed)}s — unloading model")
-            _unload_model(app)
+        await asyncio.sleep(check_interval)
+        with _MODEL_LOCK:
+            if getattr(app.state, "model", None) is None or not getattr(app.state, "model_on_gpu", False):
+                continue
+            if getattr(app.state, "in_flight", 0) > 0:
+                continue
+            elapsed = time.monotonic() - getattr(app.state, "last_activity", 0.0)
+            if elapsed >= IDLE_TIMEOUT:
+                print(f"Idle for {int(elapsed)}s — freeing GPU VRAM")
+                _unload_model(app)
 
 
 def _ensure_model(app: FastAPI):
-    """Ensure the model is loaded, reloading if it was unloaded due to inactivity."""
-    if app.state.model is None:
+    """Ensure the model is loaded on GPU, reloading from CPU RAM or disk if needed."""
+    if getattr(app.state, "model", None) is None:
         app.state.model = _load_model()
+        app.state.model_on_gpu = True
+    elif not getattr(app.state, "model_on_gpu", True):
+        import torch
+
+        if torch.cuda.is_available():
+            app.state.model.to("cuda")
+        app.state.model_on_gpu = True
     app.state.last_activity = time.monotonic()
     return app.state.model
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.model = _load_model()
+    app.state.model = None
+    app.state.model_on_gpu = False
+    app.state.in_flight = 0
     app.state.last_activity = time.monotonic()
+    if not LAZY_LOAD:
+        with _MODEL_LOCK:
+            app.state.model = _load_model()
+            app.state.model_on_gpu = True
+            app.state.last_activity = time.monotonic()
     watchdog = asyncio.create_task(_idle_watchdog(app))
     yield
     watchdog.cancel()
-    _unload_model(app)
+    with _MODEL_LOCK:
+        _unload_model(app, force_full=True)
 
 
 app = FastAPI(title="Parakeet STT", version="0.1.0", lifespan=lifespan)
 
 
+def _form_values(form, *keys: str) -> list[str]:
+    """Return string values for repeated OpenAI-style multipart fields."""
+    values = []
+    for key in keys:
+        values.extend(form.getlist(key))
+    return [str(value).strip() for value in values if str(value).strip()]
+
+
 def _timestamp_granularities_from_form(form) -> set[str]:
     """Parse OpenAI-style timestamp_granularities multipart fields."""
-    values = []
-    for key in ("timestamp_granularities[]", "timestamp_granularities"):
-        values.extend(form.getlist(key))
-    return {str(value).strip() for value in values if str(value).strip()}
+    return set(_form_values(form, "timestamp_granularities[]", "timestamp_granularities"))
+
+
+def _duration_seconds(wav_path: str) -> float:
+    """Return WAV duration in seconds."""
+    with wave.open(wav_path, "rb") as wav:
+        frames = wav.getnframes()
+        rate = wav.getframerate()
+    if rate <= 0:
+        return 0.0
+    return frames / float(rate)
+
+
+def _usage_duration(duration: float) -> dict:
+    """Return OpenAI duration usage shape."""
+    return {"type": "duration", "seconds": int(math.ceil(duration))}
+
+
+def _format_timestamp(seconds: float, separator: str) -> str:
+    """Format seconds for SRT/VTT timestamps."""
+    milliseconds = int(round(float(seconds) * 1000))
+    hours, remainder = divmod(milliseconds, 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    secs, millis = divmod(remainder, 1000)
+    return f"{hours:02}:{minutes:02}:{secs:02}{separator}{millis:03}"
+
+
+def _segments_for_openai_verbose(timestamp: dict) -> list[dict]:
+    """Convert Parakeet segment timestamps to OpenAI verbose_json segment objects."""
+    segments = []
+    for index, segment in enumerate(timestamp.get("segment", [])):
+        start = float(segment.get("start") or 0.0)
+        end = float(segment.get("end") if segment.get("end") is not None else start)
+        text = segment.get("text", segment.get("segment", ""))
+        segments.append({
+            "id": index,
+            "seek": int(round(start * 100)),
+            "start": start,
+            "end": end,
+            "text": text,
+            "tokens": [],
+            "temperature": 0.0,
+            "avg_logprob": 0.0,
+            "compression_ratio": 0.0,
+            "no_speech_prob": 0.0,
+        })
+    return segments
+
+
+def _segments_for_openai_diarized(timestamp: dict) -> list[dict]:
+    """Convert Parakeet segment timestamps to OpenAI diarized_json segment objects."""
+    segments = []
+    for index, segment in enumerate(timestamp.get("segment", [])):
+        start = float(segment.get("start") or 0.0)
+        end = float(segment.get("end") if segment.get("end") is not None else start)
+        text = segment.get("text", segment.get("segment", ""))
+        segments.append({
+            "type": "transcript.text.segment",
+            "id": f"seg_{index:03}",
+            "start": start,
+            "end": end,
+            "text": text,
+            "speaker": "A",
+        })
+    return segments
+
+
+def _subtitle_segments(text: str, segments: list[dict], duration: float) -> list[dict]:
+    """Return subtitle-ready segments, falling back to a single full-duration cue."""
+    if segments:
+        return segments
+    return [{"text": text, "start": 0.0, "end": duration}]
+
+
+def _srt_response(text: str, segments: list[dict], duration: float) -> str:
+    """Return an SRT transcription response."""
+    blocks = []
+    for index, segment in enumerate(_subtitle_segments(text, segments, duration), start=1):
+        start = _format_timestamp(segment.get("start", 0.0), ",")
+        end = _format_timestamp(segment.get("end", duration), ",")
+        blocks.append(f"{index}\n{start} --> {end}\n{segment.get('text', '')}")
+    return "\n\n".join(blocks) + "\n"
+
+
+def _vtt_response(text: str, segments: list[dict], duration: float) -> str:
+    """Return a VTT transcription response."""
+    cues = []
+    for segment in _subtitle_segments(text, segments, duration):
+        start = _format_timestamp(segment.get("start", 0.0), ".")
+        end = _format_timestamp(segment.get("end", duration), ".")
+        cues.append(f"{start} --> {end}\n{segment.get('text', '')}")
+    return "WEBVTT\n\n" + "\n\n".join(cues) + "\n"
 
 
 def _segments_for_response(timestamp: dict) -> list[dict]:
@@ -205,9 +341,15 @@ async def transcribe(
     wav_path = None
     try:
         wav_path = convert_to_wav(tmp_path)
-        stt_model = _ensure_model(request.app)
         wants_timestamps = response_format == "verbose_json"
-        result = _transcribe_wav_in_chunks(stt_model, wav_path, timestamps=wants_timestamps, chunk_seconds=CHUNK_SECONDS)
+        with _MODEL_LOCK:
+            request.app.state.in_flight = getattr(request.app.state, "in_flight", 0) + 1
+            try:
+                stt_model = _ensure_model(request.app)
+                result = _transcribe_wav_in_chunks(stt_model, wav_path, timestamps=wants_timestamps, chunk_seconds=CHUNK_SECONDS)
+            finally:
+                request.app.state.last_activity = time.monotonic()
+                request.app.state.in_flight = max(0, getattr(request.app.state, "in_flight", 1) - 1)
 
         if wants_timestamps:
             text = result.text
@@ -238,12 +380,178 @@ async def transcribe(
             os.unlink(wav_path)
 
 
+async def _openai_compatible_transcribe_impl(
+    request: Request,
+    file: UploadFile,
+    model: str,
+    language: str = "en",
+    prompt: str | None = None,
+    response_format: str = "json",
+    temperature: float = 0,
+    stream: bool | None = False,
+):
+    """OpenAI-compatible transcription implementation.
+
+    The local Parakeet backend accepts OpenAI transcription options for client
+    compatibility. Unsupported options are intentionally ignored while the
+    response shape follows OpenAI's documented transcription schemas.
+    """
+    del model, language, prompt, temperature, stream
+    form = await request.form()
+    timestamp_granularities = _timestamp_granularities_from_form(form)
+    valid_response_formats = {"json", "text", "srt", "verbose_json", "vtt", "diarized_json"}
+    if response_format not in valid_response_formats:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported response_format '{response_format}'. Expected one of: {', '.join(sorted(valid_response_formats))}",
+        )
+
+    suffix = Path(file.filename).suffix if file.filename else ".wav"
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+        tmp.write(await file.read())
+        tmp_path = tmp.name
+
+    wav_path = None
+    try:
+        wav_path = convert_to_wav(tmp_path)
+        duration = _duration_seconds(wav_path)
+        wants_timestamps = response_format in {"verbose_json", "diarized_json", "srt", "vtt"}
+        with _MODEL_LOCK:
+            request.app.state.in_flight = getattr(request.app.state, "in_flight", 0) + 1
+            try:
+                stt_model = _ensure_model(request.app)
+                result = _transcribe_wav_in_chunks(stt_model, wav_path, timestamps=wants_timestamps, chunk_seconds=CHUNK_SECONDS)
+            finally:
+                request.app.state.last_activity = time.monotonic()
+                request.app.state.in_flight = max(0, getattr(request.app.state, "in_flight", 1) - 1)
+
+        if wants_timestamps:
+            text = result.text
+            timestamp = getattr(result, "timestamp", {}) or {}
+            old_style_segments = _segments_for_response(timestamp)
+        else:
+            text = result
+            timestamp = {}
+            old_style_segments = []
+
+        if response_format == "text":
+            return PlainTextResponse(text)
+        if response_format == "srt":
+            return PlainTextResponse(_srt_response(text, old_style_segments, duration))
+        if response_format == "vtt":
+            return PlainTextResponse(_vtt_response(text, old_style_segments, duration))
+        if response_format == "verbose_json":
+            payload = {
+                "task": "transcribe",
+                "language": "english",
+                "duration": duration,
+                "text": text,
+                "usage": _usage_duration(duration),
+            }
+            if "word" in timestamp_granularities:
+                payload["words"] = timestamp.get("word", [])
+            if "segment" in timestamp_granularities or not timestamp_granularities:
+                payload["segments"] = _segments_for_openai_verbose(timestamp)
+            return payload
+        if response_format == "diarized_json":
+            return {
+                "task": "transcribe",
+                "duration": duration,
+                "text": text,
+                "segments": _segments_for_openai_diarized(timestamp),
+                "usage": _usage_duration(duration),
+            }
+        return {"text": text, "usage": _usage_duration(duration)}
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Audio conversion or transcription failed: {exc}",
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        os.unlink(tmp_path)
+        if wav_path and os.path.exists(wav_path):
+            os.unlink(wav_path)
+
+
+@app.post("/openai/v1/audio/transcriptions")
+async def openai_compatible_transcribe(
+    request: Request,
+    file: UploadFile = File(...),
+    model: str = Form(...),
+    language: str = Form(default="en"),
+    prompt: str | None = Form(default=None),
+    response_format: str = Form(default="json"),
+    temperature: float = Form(default=0),
+    stream: bool | None = Form(default=False),
+):
+    return await _openai_compatible_transcribe_impl(
+        request=request,
+        file=file,
+        model=model,
+        language=language,
+        prompt=prompt,
+        response_format=response_format,
+        temperature=temperature,
+        stream=stream,
+    )
+
+
+@app.post("/v2/audio/transcriptions")
+async def openai_compatible_transcribe_v2_alias(
+    request: Request,
+    file: UploadFile = File(...),
+    model: str = Form(...),
+    language: str = Form(default="en"),
+    prompt: str | None = Form(default=None),
+    response_format: str = Form(default="json"),
+    temperature: float = Form(default=0),
+    stream: bool | None = Form(default=False),
+):
+    return await _openai_compatible_transcribe_impl(
+        request=request,
+        file=file,
+        model=model,
+        language=language,
+        prompt=prompt,
+        response_format=response_format,
+        temperature=temperature,
+        stream=stream,
+    )
+
+
+def _models_payload() -> dict:
+    """Return an OpenAI-compatible model list payload."""
+    model_ids = [MODEL_ID, MODEL_ID.split("/")[-1], "whisper-1"]
+    seen = set()
+    data = []
+    for mid in model_ids:
+        if mid not in seen:
+            seen.add(mid)
+            data.append({"id": mid, "object": "model", "created": 0, "owned_by": "local"})
+    return {"object": "list", "data": data}
+
+
+@app.get("/v1/models")
+async def list_models():
+    return _models_payload()
+
+
+@app.get("/openai/v1/models")
+async def list_openai_models():
+    return _models_payload()
+
+
 @app.get("/health")
 async def health(request: Request):
     return {
         "status": "ok",
         "model": MODEL_ID,
-        "model_loaded": request.app.state.model is not None,
+        "model_loaded": getattr(request.app.state, "model", None) is not None,
+        "model_on_gpu": bool(getattr(request.app.state, "model_on_gpu", False)),
+        "unload_mode": UNLOAD_MODE,
+        "idle_timeout": IDLE_TIMEOUT,
     }
 
 
