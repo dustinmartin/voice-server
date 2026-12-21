@@ -196,7 +196,7 @@ async def lifespan(app: FastAPI):
         _unload_tts(app)
 
 
-app = FastAPI(title="Parakeet STT", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="Voice Server", version="0.2.0", lifespan=lifespan)
 
 
 def _form_values(form, *keys: str) -> list[str]:

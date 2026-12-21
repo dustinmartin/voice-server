@@ -1,7 +1,7 @@
 [project]
-name = "parakeet-stt"
-version = "0.1.0"
-description = "Local speech-to-text server using NVIDIA Parakeet TDT v2"
+name = "voice-server"
+version = "0.2.0"
+description = "Local OpenAI-compatible voice server (Parakeet STT + Kokoro TTS)"
 requires-python = ">=3.10,<3.13"
 dependencies = [
     "nano-parakeet",
@@ -18,3 +18,8 @@ explicit = true
 
 [tool.uv.sources]
 torch = [{ index = "pytorch-cu124" }]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+]
